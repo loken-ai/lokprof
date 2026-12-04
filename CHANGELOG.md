@@ -5,6 +5,11 @@ and versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Pull: join a pull again when its stream is cut, without a time limit.
+- Pull: fail on the error a pull reports instead of going on.
+
 ## [0.6.0] - 2026-11-15
 
 ### Added

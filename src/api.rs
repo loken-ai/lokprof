@@ -657,6 +657,70 @@ pub fn model_digest_from(tags_body: &str, model: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// How one request of a pull ended.
+enum PullEnd {
+    /// The server said `success`.
+    Success,
+    /// The server refused the pull or said it failed.
+    Failed(String),
+    /// The stream stopped before the server said how the pull ended.
+    Cut(String),
+}
+
+/// What the frames of a pull have shown so far.
+#[derive(Clone, Default)]
+struct PullProgress {
+    /// The status printed last.
+    status: String,
+    /// Whether the next frame starts a new line, after a cut.
+    fresh: bool,
+    /// How many statuses have been printed.
+    statuses: usize,
+    /// The most bytes a frame has said are done.
+    completed: u64,
+}
+
+impl PullProgress {
+    /// Print what the frame `obj` says.
+    /// Returns how the pull ended when the frame says it.
+    fn take(&mut self, obj: &serde_json::Value) -> Option<PullEnd> {
+        if let Some(e) = obj.get("error").and_then(|e| e.as_str()) {
+            return Some(PullEnd::Failed(format!("Pull failed: {}", e)));
+        }
+        let status = obj.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if status == "success" {
+            return Some(PullEnd::Success);
+        }
+        if status != self.status || self.fresh {
+            if !self.status.is_empty() && !self.fresh {
+                println!();
+            }
+            print!("    {}", status);
+            if status != self.status {
+                self.statuses += 1;
+            }
+            self.status = status.to_string();
+            self.fresh = false;
+        }
+        if let (Some(completed), Some(total)) = (
+            obj.get("completed").and_then(serde_json::Value::as_u64),
+            obj.get("total").and_then(serde_json::Value::as_u64),
+        ) {
+            self.completed = self.completed.max(completed);
+            if total > 0 {
+                let pct = (completed as f64 / total as f64) * 100.0;
+                print!(" {:.0}%", pct);
+            }
+        }
+        None
+    }
+
+    /// Whether a status or a byte has come since `before`.
+    fn advanced_from(&self, before: &PullProgress) -> bool {
+        self.statuses > before.statuses || self.completed > before.completed
+    }
+}
+
 impl BenchClient {
     /// A client of the engine at `base_url`.
     /// A request that takes longer than `timeout` is given up.
@@ -999,64 +1063,75 @@ impl BenchClient {
     }
 
     /// Pull a model from the registry (POST /api/pull), streaming progress to stdout.
-    /// Returns Ok when the pull completes successfully.
+    /// Returns Ok when the server says `success`.
+    ///
+    /// A stream cut before its end sends the pull again.
+    /// The server keeps a download going when its client leaves, and the new pull joins it.
+    /// A pull that brings no new progress ends with its error.
+    /// The client's timeout bounds a silence of the stream, not the length of the pull.
     pub async fn pull_model(&self, model: &str) -> Result<(), String> {
-        let url = format!("{}/api/pull", self.base_url);
-        let body = serde_json::json!({ "name": model, "stream": true });
-
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .timeout(Duration::from_secs(3600)) // 1 hour for large models
-            .send()
-            .await
-            .map_err(|e| format!("Pull request failed: {}", e))?;
-
-        if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("Pull failed: {}", text));
-        }
-
-        // Read NDJSON progress stream
-        let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
-        let mut last_status = String::new();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("Pull stream error: {}", e))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
-                if line.is_empty() {
-                    continue;
+        let http = HttpClient::builder()
+            .connect_timeout(self.timeout)
+            .read_timeout(self.timeout)
+            .build()
+            .map_err(|e| format!("Pull client: {}", e))?;
+        let mut shown = PullProgress::default();
+        loop {
+            let before = shown.clone();
+            match self.pull_once(&http, model, &mut shown).await {
+                PullEnd::Success => {
+                    println!();
+                    return Ok(());
                 }
-                if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) {
-                    let status = obj.get("status").and_then(|s| s.as_str()).unwrap_or("");
-                    if status != last_status {
-                        if !last_status.is_empty() {
-                            println!();
-                        }
-                        print!("    {}", status);
-                        last_status = status.to_string();
-                    }
-                    // Show download progress
-                    if let (Some(completed), Some(total)) = (
-                        obj.get("completed").and_then(serde_json::Value::as_u64),
-                        obj.get("total").and_then(serde_json::Value::as_u64),
-                    ) {
-                        if total > 0 {
-                            let pct = (completed as f64 / total as f64) * 100.0;
-                            print!(" {:.0}%", pct);
-                        }
-                    }
+                PullEnd::Failed(e) => {
+                    println!();
+                    return Err(e);
+                }
+                PullEnd::Cut(e) if shown.advanced_from(&before) => {
+                    println!();
+                    println!("    pull cut ({}), joining it again", e);
+                    shown.fresh = true;
+                }
+                PullEnd::Cut(e) => {
+                    println!();
+                    return Err(format!("Pull of {} cut without progress: {}", model, e));
                 }
             }
         }
-        println!();
-        Ok(())
+    }
+
+    /// Send the pull of `model` once and follow its frames until it ends.
+    async fn pull_once(&self, http: &HttpClient, model: &str, shown: &mut PullProgress) -> PullEnd {
+        let url = format!("{}/api/pull", self.base_url);
+        let body = serde_json::json!({ "name": model, "stream": true });
+        let resp = match http.post(&url).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => return PullEnd::Cut(format!("Pull request failed: {}", e)),
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return PullEnd::Failed(format!("Pull failed: {} {}", status, text));
+        }
+        let mut stream = resp.bytes_stream();
+        let mut buffer = Vec::new();
+        loop {
+            let chunk = match stream.next().await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(e)) => return PullEnd::Cut(format!("Pull stream error: {}", e)),
+                None => return PullEnd::Cut("the stream ended before success".to_string()),
+            };
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let Ok(obj) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if let Some(end) = shown.take(&obj) {
+                    return end;
+                }
+            }
+        }
     }
 
     /// Ensure a model is available - pull it if not found.
@@ -2057,6 +2132,109 @@ mod image_tests {
         let m2 = asr_metrics_from("x".to_string(), 1000.0, b"not a wav", None);
         assert_eq!(m2.wer, None);
         assert_eq!(m2.audio_seconds, 0.0);
+    }
+
+    /// A server on a free port that answers its connections in turn, each with its script, and
+    /// hangs up after each.
+    /// It gives back its address and each request it read.
+    fn serve_each(scripts: Vec<Vec<&'static str>>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for script in scripts {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                // The head, then the body its length names.
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                    if let Some(at) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if got.len() >= at + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&got).to_string());
+                for piece in script {
+                    let _ = sock.write_all(piece.as_bytes());
+                }
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    const PULL_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+
+    /// A pull whose stream is cut is sent again, and the second one joins the download.
+    /// It ends at `success`.
+    #[tokio::test]
+    async fn a_cut_pull_is_sent_again_and_ends_at_success() {
+        let (url, requests) = serve_each(vec![
+            vec![
+                PULL_HEAD,
+                "{\"status\":\"downloading\",\"total\":100,\"completed\":10}\n",
+            ],
+            vec![
+                PULL_HEAD,
+                "{\"status\":\"downloading\",\"total\":100,\"completed\":60}\n",
+                "{\"status\":\"success\"}\n",
+            ],
+        ]);
+        let client =
+            BenchClient::with_protocol(url, false, Protocol::Ollama, Duration::from_secs(10));
+        client
+            .pull_model("m:1b")
+            .await
+            .expect("the second pull ends at success");
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|r| r.starts_with("POST /api/pull") && r.contains("\"m:1b\"")));
+    }
+
+    /// A pull the server says failed ends with its error, and is not sent again.
+    /// A pull cut again without new progress ends with the cut.
+    #[tokio::test]
+    async fn a_failed_or_stalled_pull_ends() {
+        let (url, requests) = serve_each(vec![
+            vec![
+                PULL_HEAD,
+                "{\"status\":\"error\",\"error\":\"no such model\"}\n",
+            ],
+            vec![
+                PULL_HEAD,
+                "{\"status\":\"downloading\",\"total\":100,\"completed\":10}\n",
+            ],
+            vec![
+                PULL_HEAD,
+                "{\"status\":\"downloading\",\"total\":100,\"completed\":10}\n",
+            ],
+        ]);
+        let client =
+            BenchClient::with_protocol(url, false, Protocol::Ollama, Duration::from_secs(10));
+        let e = client.pull_model("m").await.unwrap_err();
+        assert!(e.contains("no such model"), "{e}");
+        assert_eq!(requests.try_iter().count(), 1);
+        let e = client.pull_model("m").await.unwrap_err();
+        assert!(e.contains("without progress"), "{e}");
+        assert_eq!(requests.try_iter().count(), 2);
     }
 
     /// A one-shot HTTP server on a free port.
