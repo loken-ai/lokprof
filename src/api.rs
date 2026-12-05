@@ -2240,16 +2240,48 @@ mod image_tests {
     /// A one-shot HTTP server on a free port.
     /// The connection gets `script` written to it, a piece at a time with `pause` between them.
     /// The connection then stays open for `hold`.
+    /// Reads one HTTP request from `sock`: its headers, then the body its `Content-Length` names.
+    fn read_request(sock: &mut std::net::TcpStream) -> std::io::Result<()> {
+        use std::io::Read;
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let end = loop {
+            if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            let n = sock.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            got.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+        let body = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while got.len() < end + body {
+            let n = sock.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    }
+
     fn serve_once(script: Vec<&'static str>, pause: Duration, hold: Duration) -> String {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
+            // The whole request is read before the answer.
+            // A socket closed with unread bytes is reset, and the client sees an error.
+            let _ = read_request(&mut sock);
             for piece in script {
                 let _ = sock.write_all(piece.as_bytes());
                 let _ = sock.flush();
