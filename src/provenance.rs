@@ -594,6 +594,7 @@ mod tests {
     }
 
     /// A fake `/proc` with 2 engines running the same file and 1 process that is no engine.
+    #[cfg(unix)]
     #[test]
     fn engine_binaries_are_hashed_once_per_file() {
         let root = scratch("fake-proc");
