@@ -2823,7 +2823,7 @@ fn save_json(
         // Declared first, because a reader compares majors before anything else and refuses
         // across them: a rule change is not a new column, it is a different measurement.
         "schema": provenance::SCHEMA,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.f+00:00").to_string(),
         // What produced the numbers. A rate from another driver, kernel or card is a
         // different rate, and nothing else in this file would say so.
         "machine": subjects
